@@ -1,7 +1,13 @@
+mod account_sync;
 mod api;
+mod download_io;
+mod download_plan;
+mod download_queue;
+mod hls_download;
 #[cfg(target_os = "ios")]
 mod ios_layout;
 mod lines;
+mod local_media;
 #[cfg(target_os = "linux")]
 mod linux_http;
 mod logging;
@@ -12,7 +18,10 @@ mod media_dns;
 mod net;
 mod network_policy;
 mod playback_log;
+mod proxy;
+mod search_hot;
 mod session;
+mod ts_mp4;
 
 use api::Api;
 use tauri::Manager;
@@ -58,6 +67,7 @@ pub fn run() {
                 .build(),
         )
         .manage(Api::new())
+        .manage(download_queue::Downloads::new())
         .on_page_load(|webview, payload| {
             #[cfg(target_os = "ios")]
             {
@@ -86,7 +96,9 @@ pub fn run() {
                 net::bind_base(&dir);
                 playback_log::bind(&dir);
                 let state: tauri::State<Api> = app.state();
-                state.session.bind(dir);
+                state.session.bind(dir.clone());
+                let downloads: tauri::State<download_queue::Downloads> = app.state();
+                downloads.attach(app.handle().clone());
             }
             // Linux 的 <video> 由 GStreamer 播放，它只认常规 HTTP scheme；
             // 这里起一个 loopback 代理，前端与 m3u8 改写都指向它（见 linux_http.rs）
@@ -149,11 +161,25 @@ pub fn run() {
             let uri = request.uri().clone();
             let path = uri.path().to_string();
             let query = uri.query().unwrap_or("").to_string();
+            let range = if request.method() == tauri::http::Method::GET
+                && !request.headers().contains_key("If-Range")
+                && request.headers().get_all("Range").iter().count() == 1
+            {
+                request.headers().get("Range").and_then(|value| value.to_str().ok()).map(str::to_string)
+            } else {
+                None
+            };
+            if path == "/local" {
+                tauri::async_runtime::spawn(async move {
+                    responder.respond(download_queue::local_file_response(&query, range.as_deref()));
+                });
+                return;
+            }
             // 自定义协议基址随平台不同，统一定义在 media::LOCAL_ORIGIN
             // （Windows/Android 是 http://<scheme>.localhost，macOS/iOS/Linux 是 <scheme>://localhost）。
             // 它同时是 m3u8 分片/key 改写用的前缀，必须与前端 src/api.ts 的 LOCAL 一致。
             tauri::async_runtime::spawn(async move {
-                let mut resp = media::handle(&path, &query, media::LOCAL_ORIGIN).await;
+                let mut resp = media::handle_with_range(&path, &query, media::LOCAL_ORIGIN, range.as_deref()).await;
                 if let Some(origin) =
                     request_origin.and_then(|s| tauri::http::HeaderValue::from_str(&s).ok())
                 {
@@ -180,6 +206,11 @@ pub fn run() {
             api::net_diag,
             api::line_state,
             api::line_set,
+            api::line_custom_set,
+            api::line_reset,
+            api::proxy_state,
+            api::proxy_set,
+            api::proxy_test,
             api::line_mirrors,
             api::line_probe,
             api::line_auto,
@@ -193,6 +224,9 @@ pub fn run() {
             api::api_register,
             api::api_logout,
             api::api_me,
+            api::account_merge,
+            api::api_account_history,
+            api::api_account_history_record,
             api::api_feed,
             api::api_topics,
             api::api_topic,
@@ -223,6 +257,15 @@ pub fn run() {
             api::api_like,
             api::api_collect,
             api::api_follow,
+            download_queue::download_start,
+            download_queue::download_series,
+            download_queue::download_pause,
+            download_queue::download_resume,
+            download_queue::download_cancel,
+            download_queue::download_delete,
+            download_queue::download_progress,
+            download_queue::download_list,
+            download_queue::download_open,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

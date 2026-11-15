@@ -5,6 +5,7 @@ import type { VideoCard } from "../types";
 import { useStore } from "../store";
 import { ISearch } from "../icons";
 import { Empty } from "../components/ui";
+import { blockReason, useContentPreferences } from "../contentPreferences";
 
 /* Fisher-Yates 洗牌：首页第一页随机打乱，避免每次进来都停在同一个 top1 */
 function shuffle<T>(arr: T[]): T[] {
@@ -84,7 +85,8 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lineEpoch]);
 
-  const ids = items.map((v) => v.id);
+  const prefs = useContentPreferences();
+  const ids = items.filter((video) => !blockReason(video.tags || [], prefs)).map((video) => video.id);
 
   return (
     <div className="absolute inset-0 bg-black">

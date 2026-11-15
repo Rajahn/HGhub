@@ -416,9 +416,71 @@ pub async fn handle(path: &str, query: &str, origin: &str) -> Response<Vec<u8>> 
     response
 }
 
+/// 没有 Range 时与原来的 200 整包相同。有单段 Range 时截成 206。
+pub async fn handle_with_range(path: &str, query: &str, origin: &str, range: Option<&str>) -> Response<Vec<u8>> {
+    apply_byte_range(handle(path, query, origin).await, range)
+}
+
+/// 选自 HGhubX aedd153 的媒体 Range 处理（PolyForm Noncommercial 1.0.0，HGhubX contributors）。
+fn apply_byte_range(mut response: Response<Vec<u8>>, range: Option<&str>) -> Response<Vec<u8>> {
+    use tauri::http::HeaderValue;
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    response.headers_mut().insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+    let Some((first, last)) = range.and_then(|value| value.trim().strip_prefix("bytes=")).and_then(|value| value.split_once('-')) else {
+        return response;
+    };
+    let number = |text: &str| -> Option<usize> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) { None } else { text.parse().ok() }
+    };
+    let len = response.body().len();
+    let bounds = if first.is_empty() {
+        let Some(suffix) = number(last) else { return response };
+        (suffix > 0 && len > 0).then(|| (len.saturating_sub(suffix), len - 1))
+    } else {
+        let Some(start) = number(first) else { return response };
+        let end = if last.is_empty() { len.saturating_sub(1) } else {
+            let Some(end) = number(last) else { return response };
+            if end < start { return response; }
+            end
+        };
+        (start < len).then(|| (start, end.min(len.saturating_sub(1))))
+    };
+    let content_range = if let Some((start, end)) = bounds {
+        let body = response.body_mut();
+        body.truncate(end + 1);
+        if start > 0 { body.drain(..start); }
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        format!("bytes {start}-{end}/{len}")
+    } else {
+        response.body_mut().clear();
+        *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        format!("bytes */{len}")
+    };
+    let length = response.body().len().to_string();
+    response.headers_mut().insert("Content-Length", HeaderValue::from_str(&length).unwrap_or(HeaderValue::from_static("0")));
+    if let Ok(value) = HeaderValue::from_str(&content_range) {
+        response.headers_mut().insert("Content-Range", value);
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_range_keeps_full_body_without_a_header_and_slices_one_range() {
+        let full = apply_byte_range(respond(200, "video/mp2t", b"0123456789".to_vec(), "no-store"), None);
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.body(), b"0123456789");
+        let part = apply_byte_range(respond(200, "video/mp2t", b"0123456789".to_vec(), "no-store"), Some("bytes=2-5"));
+        assert_eq!(part.status(), 206);
+        assert_eq!(part.body(), b"2345");
+        let bad = apply_byte_range(respond(200, "video/mp2t", b"0123456789".to_vec(), "no-store"), Some("bytes=20-30"));
+        assert_eq!(bad.status(), 416);
+    }
 
     #[test]
     fn dateranges_keep_timing_and_scte_metadata_but_drop_external_resources() {

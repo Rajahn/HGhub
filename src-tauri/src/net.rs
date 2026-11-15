@@ -36,6 +36,8 @@ pub const DEFAULT_BASE: &str = "https://huangguoai.com";
 
 /// 当前上游基址（不带结尾斜杠）。可在设置里切到固定线路 2 或镜像线路，运行时立即生效。
 static BASE: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(DEFAULT_BASE.to_string()));
+/// 只有用户在 v2 线路文件里显式保存的自定义镜像才为 true。旧的 `{base}` 不授予登录权。
+static CUSTOM_LINE: AtomicBool = AtomicBool::new(false);
 /// 线路配置落盘位置（应用数据目录/line.json），由 [`bind_base`] 在启动时绑定。
 static BASE_FILE: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 
@@ -64,14 +66,20 @@ pub fn normalize_base(raw: &str) -> Option<String> {
 /// 国内网络连不上 `.com`，只能用镜像；镜像和主站是同一后端、同一个账号体系。
 /// 只认发布页真的给过的地址（见 [`crate::lines::is_trusted_mirror`]），
 /// 用户手填的任意域名依旧会被严格模式拦下。
+pub fn is_custom_line() -> bool {
+    CUSTOM_LINE.load(Ordering::Relaxed)
+}
+
 pub fn trusted_auth_origin(origin: &str) -> bool {
     matches!(origin, "https://huangguoai.com" | "https://huangguoai.ai")
         || crate::lines::is_trusted_mirror(origin)
+        || (is_custom_line() && base() == origin)
 }
 
 /// 启动时读回上次选择的线路（文件不存在 / 内容坏了就保持默认）。
 pub fn bind_base(dir: &std::path::Path) {
     network_policy::bind_security(dir);
+    crate::proxy::bind(dir);
     let path = dir.join("line.json");
     if let Ok(text) = std::fs::read_to_string(&path) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -80,15 +88,29 @@ pub fn bind_base(dir: &std::path::Path) {
                 .and_then(|x| x.as_str())
                 .and_then(normalize_base)
             {
+                let custom = custom_consent(&v, &next);
                 crate::lines::remember_line(&next);
                 if let Ok(mut cur) = BASE.write() {
                     *cur = next;
                 }
+                CUSTOM_LINE.store(custom, Ordering::Relaxed);
             }
         }
     }
     if let Ok(mut f) = BASE_FILE.write() {
         *f = Some(path);
+    }
+}
+
+fn custom_consent(value: &Value, base: &str) -> bool {
+    value.get("v").and_then(Value::as_u64) == Some(2)
+        && value.get("custom").and_then(Value::as_bool).unwrap_or(false)
+        && base != DEFAULT_BASE
+}
+
+fn write_line(next: &str, custom: bool) {
+    if let Some(path) = BASE_FILE.read().ok().and_then(|p| p.clone()) {
+        let _ = std::fs::write(path, json!({ "v": 2, "base": next, "custom": custom }).to_string());
     }
 }
 
@@ -101,15 +123,39 @@ pub fn set_base(url: &str) -> Result<String, String> {
     if let Ok(mut cur) = BASE.write() {
         *cur = next.clone();
     }
-    if let Some(path) = BASE_FILE.read().ok().and_then(|p| p.clone()) {
-        let _ = std::fs::write(path, json!({ "base": next }).to_string());
-    }
+    CUSTOM_LINE.store(false, Ordering::Relaxed);
+    write_line(&next, false);
     if previous != next {
         crate::playback_log::record(
             "line.changed",
             json!({
                 "previous_host": url::Url::parse(&previous).ok().and_then(|u| u.host_str().map(str::to_owned)),
                 "line_host": url::Url::parse(&next).ok().and_then(|u| u.host_str().map(str::to_owned)),
+            }),
+        );
+    }
+    Ok(next)
+}
+
+/// 用户显式保存的 HTTPS 镜像。旧线路文件不会走到这里，因此不会自动获得登录权。
+pub fn set_custom_base(url: &str) -> Result<String, String> {
+    let next = normalize_base(url)
+        .ok_or_else(|| "线路地址无效（需要纯 HTTPS 站点地址，禁止内网）".to_string())?;
+    let previous = base();
+    crate::lines::remember_line(&next);
+    if let Ok(mut cur) = BASE.write() {
+        *cur = next.clone();
+    }
+    let custom = next != DEFAULT_BASE;
+    CUSTOM_LINE.store(custom, Ordering::Relaxed);
+    write_line(&next, custom);
+    if previous != next {
+        crate::playback_log::record(
+            "line.changed",
+            json!({
+                "previous_host": url::Url::parse(&previous).ok().and_then(|u| u.host_str().map(str::to_owned)),
+                "line_host": url::Url::parse(&next).ok().and_then(|u| u.host_str().map(str::to_owned)),
+                "custom": custom,
             }),
         );
     }
@@ -133,24 +179,71 @@ fn proxy_override() -> Option<String> {
 /// 注意：reqwest 的 `system-proxy` 只在构建时读一次注册表 / 环境变量。代理软件被关掉后，
 /// 旧客户端仍会往 `127.0.0.1:7897` 建隧道，症状是满屏 `tunnel error: failed to create
 /// underlying connection`（浏览器却是通的，因为它每次都重读系统代理）。所以这里允许重建。
-fn build_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+enum UpstreamProxy {
+    /// 桌面系统代理，以及环境变量 `HGHUB_PROXY`。安卓读不到 Wi-Fi 代理。
+    System,
+    Direct,
+    Explicit(String),
+}
+
+fn current_proxy() -> UpstreamProxy {
+    match crate::proxy::mode() {
+        crate::proxy::Mode::Off => UpstreamProxy::Direct,
+        crate::proxy::Mode::Custom => crate::proxy::custom_url()
+            .map(UpstreamProxy::Explicit)
+            .unwrap_or(UpstreamProxy::Direct),
+        crate::proxy::Mode::System => UpstreamProxy::System,
+    }
+}
+
+fn proxy_cache_tag(route: &UpstreamProxy) -> String {
+    match route {
+        UpstreamProxy::Direct => "direct".into(),
+        UpstreamProxy::System => "system".into(),
+        UpstreamProxy::Explicit(url) => {
+            let hash = url.bytes().fold(0u64, |acc, byte| acc.wrapping_mul(131).wrapping_add(byte as u64));
+            format!("explicit:{hash:x}")
+        }
+    }
+}
+
+fn apply_proxy(builder: reqwest::ClientBuilder, route: &UpstreamProxy) -> Result<reqwest::ClientBuilder, String> {
+    match route {
+        UpstreamProxy::Direct => Ok(builder.no_proxy()),
+        UpstreamProxy::Explicit(url) => {
+            let proxy = reqwest::Proxy::all(url).map_err(|_| "代理配置无效（已隐藏原始值）")?;
+            Ok(builder.no_proxy().proxy(proxy))
+        }
+        UpstreamProxy::System => {
+            if let Some(p) = proxy_override() {
+                let proxy = reqwest::Proxy::all(&p).map_err(|_| "HGHUB_PROXY 配置无效（已隐藏原始值）")?;
+                Ok(builder.proxy(proxy))
+            } else {
+                Ok(builder)
+            }
+        }
+    }
+}
+
+fn build_client(host: &str, addrs: &[SocketAddr], identity: bool, route: &UpstreamProxy) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
-        .gzip(true)
-        .brotli(true)
-        .pool_idle_timeout(Duration::from_secs(60));
+        // 移动网络会拆掉空闲连接。空闲太久的连接被复用时，reqwest 只显示
+        // “error sending request”，所以缩短连接池并打开 TCP keepalive。
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(15));
+    // 整文件下载必须看到原始字节和 Content-Length。gzip 会让断点偏移和正文长度对不上。
+    if !identity {
+        builder = builder.gzip(true).brotli(true);
+    }
     if !addrs.is_empty() {
         builder = builder.resolve_to_addrs(host, addrs);
     }
-    if let Some(p) = proxy_override() {
-        // 错误信息不能含原始代理 URL（其中可能有用户名/密码）。
-        let proxy = reqwest::Proxy::all(&p).map_err(|_| "HGHUB_PROXY 配置无效（已隐藏原始值）")?;
-        builder = builder.proxy(proxy);
-    }
+    builder = apply_proxy(builder, route)?;
     builder
         .build()
         .map_err(|_| "无法创建 HTTP 客户端".to_string())
@@ -172,15 +265,16 @@ fn cached_client(cache: &ClientCache, key: &str, now: Instant) -> Option<Arc<req
 /// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
 /// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
 async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
-    client_for_dns(raw, false).await
+    client_for_dns(raw, false, false).await
 }
 
-async fn client_for_dns(raw: &str, public_dns: bool) -> Result<(url::Url, Arc<reqwest::Client>), String> {
+async fn client_for_dns(raw: &str, public_dns: bool, identity: bool) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
     let port = target.port_or_known_default().ok_or("目标端口无效")?;
-    let key = format!("{strict}:{host}:{port}:{public_dns}");
+    let route = current_proxy();
+    let key = format!("{strict}:{host}:{port}:{public_dns}:{identity}:{}", proxy_cache_tag(&route));
     {
         let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
         if let Some(http) = cached_client(&cache, &key, Instant::now()) {
@@ -188,7 +282,7 @@ async fn client_for_dns(raw: &str, public_dns: bool) -> Result<(url::Url, Arc<re
         }
     }
     let (addrs, ttl) = if public_dns {
-        let resolver = build_client(crate::media_dns::HOST, &crate::media_dns::BOOTSTRAP)?;
+        let resolver = build_client(crate::media_dns::HOST, &crate::media_dns::BOOTSTRAP, false, &current_proxy())?;
         let resolution = crate::media_dns::resolve(&resolver, host, port).await?;
         network_policy::check_addresses_with_mode(&resolution.addresses, strict)?;
         (resolution.addresses, CLIENT_TTL.min(resolution.ttl))
@@ -197,7 +291,7 @@ async fn client_for_dns(raw: &str, public_dns: bool) -> Result<(url::Url, Arc<re
     } else {
         (Vec::new(), CLIENT_TTL)
     };
-    let http = Arc::new(build_client(host, &addrs)?);
+    let http = Arc::new(build_client(host, &addrs, identity, &route)?);
     let now = Instant::now();
     let mut cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
     // 同时到达的请求可能已完成解析；不延长已有结果的有效期。
@@ -246,7 +340,7 @@ async fn get_with_dns(
         let mut next = network_policy::parse_target(raw).map_err(|e| policy_error("parse", e))?;
         for hop in 0..=5 {
             let resolving = Instant::now();
-            let (target, http) = client_for_dns(next.as_str(), public_dns).await.map_err(|e| policy_error("dns_or_client", e))?;
+            let (target, http) = client_for_dns(next.as_str(), public_dns, false).await.map_err(|e| policy_error("dns_or_client", e))?;
             crate::playback_log::record("network.target_ready", json!({"resource": crate::playback_log::resource_id(raw), "target_resource": crate::playback_log::resource_id(target.as_str()), "dns_or_client_ms": resolving.elapsed().as_millis() as u64, "hop": hop}));
             let mut request = http.get(target.clone()).timeout(timeout);
             if let Some(value) = accept {
@@ -305,11 +399,7 @@ static LAST_HEAL: Lazy<std::sync::Mutex<Option<Instant>>> =
 /// 请求失败后按需重建客户端：代理隧道错误、连接被拒 / 超时都算「网络环境可能变了」。
 /// 3 秒内只重建一次，批量探测不会反复重建。
 pub fn heal_client(reason: &str) {
-    let connectish = reason.contains("Connect")
-        || reason.contains("timed out")
-        || reason.contains("refused")
-        || reason.contains("dns");
-    if !is_proxy_error(reason) && !connectish {
+    if !is_proxy_error(reason) && !crate::download_plan::should_refresh_client(reason) {
         return;
     }
     let mut last = match LAST_HEAL.lock() {
@@ -685,7 +775,7 @@ where
     Fut: std::future::Future<Output = Result<T, String>>,
 {
     let mut last = String::from("network error");
-    let attempts = if retry { 3 } else { 1 };
+    let attempts = crate::download_plan::attempts_for(retry);
     for attempt in 0..attempts {
         match f().await {
             Ok(v) => return Ok(v),
@@ -696,7 +786,7 @@ where
                 }
                 heal_client(&last);
                 if attempt + 1 < attempts {
-                    tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
+                    tokio::time::sleep(crate::download_plan::retry_delay(attempt)).await;
                 }
             }
         }
@@ -760,7 +850,7 @@ pub async fn edge(
             ))
         && !trusted_auth_origin(&cur)
     {
-        return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
+        return Err("这条线路还不能登录。请改用固定线路，或在线路设置里明确保存自定义 HTTPS 镜像。旧的线路文件不会自动获得登录权限。".into());
     }
     let (encoded, ctype) = match &body {
         Some(v) => (
@@ -872,7 +962,8 @@ pub async fn edge(
             result
         }
     })
-    .await?;
+    .await
+    .map_err(|err| crate::download_plan::user_facing_net_error(&err))?;
 
     if value.is_null() {
         return Ok(Value::Null);
@@ -952,6 +1043,141 @@ pub async fn fetch_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String>
         }
     })
     .await
+    .map_err(|err| crate::download_plan::user_facing_net_error(&err))
+}
+
+pub struct OpenedDownload {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+    pub content_type: Option<String>,
+    pub response: Option<reqwest::Response>,
+}
+
+fn header_text(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+    headers.get(name).and_then(|value| value.to_str().ok()).map(|text| text.trim().to_string()).filter(|text| !text.is_empty())
+}
+
+/// 整文件下载。请求头阶段 20 秒超时；正文单独放宽，并由调用方按 20 秒无数据判断卡死。
+/// 不启用压缩，保证 Range / Content-Length 对的是原始字节。
+pub async fn open_download(raw: &str, range_from: Option<u64>, if_range: Option<&str>) -> Result<OpenedDownload, String> {
+    let mut next = network_policy::parse_target(raw)?;
+    for hop in 0..=5 {
+        let (target, http) = client_for_dns(next.as_str(), false, true).await?;
+        let mut request = http.get(target.clone()).timeout(Duration::from_secs(3 * 60 * 60));
+        if let Some(from) = range_from {
+            request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
+        }
+        if let Some(validator) = if_range.filter(|value| !value.is_empty()) {
+            request = request.header(reqwest::header::IF_RANGE, validator);
+        }
+        request = request.header(reqwest::header::ACCEPT, "*/*");
+        let response = tokio::time::timeout(Duration::from_secs(20), request.send())
+            .await
+            .map_err(|_| "请求超时".to_string())?
+            .map_err(|err| err_text(&err))?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == 5 {
+                return Err("重定向次数超过限制".into());
+            }
+            let location = response.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok()).ok_or("重定向缺少有效 Location")?;
+            next = network_policy::redirect_target(&target, location)?;
+            continue;
+        }
+        let headers = response.headers();
+        let opened = OpenedDownload {
+            status,
+            etag: header_text(headers, reqwest::header::ETAG),
+            last_modified: header_text(headers, reqwest::header::LAST_MODIFIED),
+            content_length: header_text(headers, reqwest::header::CONTENT_LENGTH).and_then(|value| value.parse().ok()),
+            content_range: header_text(headers, reqwest::header::CONTENT_RANGE),
+            content_type: header_text(headers, reqwest::header::CONTENT_TYPE),
+            response: None,
+        };
+        if status == 416 {
+            return Ok(opened);
+        }
+        if status != 200 && status != 206 {
+            return Err(format!("HTTP {status}"));
+        }
+        return Ok(OpenedDownload { response: Some(response), ..opened });
+    }
+    Err("重定向次数超过限制".into())
+}
+
+/// 设置页要看到用户填过的地址；日志和诊断只看打码后的出口。
+pub fn proxy_state() -> Value {
+    let config = crate::proxy::snapshot();
+    let route = current_proxy();
+    let effective = match &route {
+        UpstreamProxy::Direct => None,
+        UpstreamProxy::Explicit(url) => Some(redact_proxy(url)),
+        UpstreamProxy::System => proxy_override().map(|value| redact_proxy(&value)),
+    };
+    json!({
+        "mode": config.mode.as_str(),
+        "url": config.url,
+        "effective": effective,
+        "android_system_proxy": "unsupported",
+        "note": "安卓不会读取系统或 Wi-Fi 代理。手机请用自定义代理，或选直连。跟随系统只对桌面系统代理和 HGHUB_PROXY 生效。",
+    })
+}
+
+fn hide_proxy_locations(text: &str) -> String {
+    if text.contains("://") {
+        "代理检测失败，地址已隐藏".into()
+    } else {
+        crate::download_plan::user_facing_net_error(text)
+    }
+}
+
+/// 用未保存的代理草稿探测当前线路，不改正在使用的客户端。
+pub async fn test_proxy(mode: &str, url: &str) -> Value {
+    let config = match crate::proxy::Config::for_test(mode, url) {
+        Ok(config) => config,
+        Err(error) => return json!({"ok": false, "ms": 0, "error": error}),
+    };
+    let route = match config.mode {
+        crate::proxy::Mode::Off => UpstreamProxy::Direct,
+        crate::proxy::Mode::Custom => UpstreamProxy::Explicit(config.url),
+        crate::proxy::Mode::System => UpstreamProxy::System,
+    };
+    let started = Instant::now();
+    let origin = base();
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
+        let raw = format!("{origin}/api/edge/request");
+        let target = network_policy::parse_target(&raw)?;
+        let host = target.host_str().ok_or("目标缺少主机名")?;
+        let strict = network_policy::strict_security();
+        let addrs = if strict && !matches!(route, UpstreamProxy::Explicit(_)) {
+            network_policy::resolve_target(&target, strict).await?
+        } else {
+            Vec::new()
+        };
+        let client = build_client(host, &addrs, false, &route)?;
+        let envelope = json!({"method": "GET", "path": "/api/videos?page=1&size=1", "body": "", "content_type": ""});
+        let response = client.post(target).json(&envelope).send().await.map_err(|err| err_text(&err))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let bytes = response.bytes().await.map_err(|err| err_text(&err))?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| "代理检测没有返回接口数据".to_string())?;
+        if value.get("status").and_then(Value::as_i64) == Some(1) {
+            Ok(())
+        } else {
+            Err("代理检测未通过".into())
+        }
+    }).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(Ok(())) => json!({"ok": true, "ms": ms}),
+        Ok(Err(error)) => json!({"ok": false, "ms": ms, "error": hide_proxy_locations(&error)}),
+        Err(_) => json!({"ok": false, "ms": ms, "error": "代理连通性测试超时（8 秒）"}),
+    }
 }
 
 #[cfg(test)]
@@ -973,7 +1199,7 @@ mod tests {
             .unwrap();
         refresh_client();
         CLIENTS.lock().unwrap().insert(
-            format!("{}:{host}:{port}:false", network_policy::strict_security()),
+            format!("{}:{host}:{port}:false:false:system", network_policy::strict_security()),
             (Instant::now() + CLIENT_TTL, Arc::new(failed_client)),
         );
         let (_, bytes) = fetch_bytes(&raw).await.expect("备用 DNS 应恢复真实媒体下载");
@@ -1029,6 +1255,16 @@ mod tests {
     }
 
     #[test]
+    fn legacy_line_file_does_not_grant_login_to_a_custom_origin() {
+        let old = json!({"base": "https://mirror.example"});
+        assert!(!custom_consent(&old, "https://mirror.example"));
+        let saved = json!({"v": 2, "base": "https://mirror.example", "custom": true});
+        assert!(custom_consent(&saved, "https://mirror.example"));
+        let cleared = json!({"v": 2, "base": "https://huangguoai.com", "custom": true});
+        assert!(!custom_consent(&cleared, DEFAULT_BASE));
+    }
+
+    #[test]
     fn api_operation_labels_exclude_user_input() {
         for (path, expected) in [
             ("/api/videos?page=1&size=10", "feed"),
@@ -1045,7 +1281,7 @@ mod tests {
     #[tokio::test]
     async fn non_idempotent_operations_are_attempted_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        for (retry, expected) in [(false, 1), (true, 3)] {
+        for (retry, expected) in [(false, 1), (true, 4)] {
             let calls = AtomicUsize::new(0);
             let result = with_retry(retry, || async {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -1176,7 +1412,7 @@ mod tests {
             let err = edge("https://mirror.invalid", "POST", path, body, token)
                 .await
                 .unwrap_err();
-            assert!(err.contains("镜像线路仅供游客浏览"));
+            assert!(err.contains("这条线路还不能登录"));
         }
     }
 

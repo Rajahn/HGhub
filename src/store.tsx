@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, platform as envPlatform } from "./api";
+import { accountKey, activeAccount, enterAccount, leaveAccount, libraryOf, rememberAccount } from "./accountBoundary";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "./html";
 import type { User } from "./types";
 
@@ -33,7 +34,8 @@ export type Page =
   | { kind: "tags"; key: string }
   | { kind: "tag"; key: string; tag: string; name: string }
   | { kind: "following"; key: string }
-  | { kind: "user"; key: string; id: number; name?: string };
+  | { kind: "user"; key: string; id: number; name?: string }
+  | { kind: "library"; key: string };
 
 export type PageInput =
   | { kind: "feed"; videoIds: number[]; index: number; title: string; source?: string; feedKind?: "video" | "post"; startEp?: number; startTime?: number }
@@ -47,7 +49,8 @@ export type PageInput =
   | { kind: "tags" }
   | { kind: "tag"; tag: string; name: string }
   | { kind: "following" }
-  | { kind: "user"; id: number; name?: string };
+  | { kind: "user"; id: number; name?: string }
+  | { kind: "library" };
 
 export type Toast = {
   id: number;
@@ -171,6 +174,8 @@ let seq = 0;
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [p, setP] = useState<Persist>(loadPersist);
+  const persistRef = useRef(p);
+  persistRef.current = p;
   const [theme, setThemeState] = useState<Theme>(readTheme);
   const [tab, setTabRaw] = useState<Tab>("home");
   const [stack, setStack] = useState<Page[]>([]);
@@ -195,6 +200,46 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     try { localStorage.setItem(LS, JSON.stringify(p)); } catch { /* ignore */ }
   }, [p]);
+
+  useEffect(() => {
+    let cancel = false;
+    const sync = async () => {
+      if (!user?.id) {
+        if (activeAccount()) setP((current) => ({ ...current, ...leaveAccount(libraryOf(current)) }));
+        return;
+      }
+      const line = await api.lineState().catch(() => null);
+      if (cancel || !line?.base) return;
+      const key = accountKey(line.base, user.id);
+      const entered = enterAccount(libraryOf(persistRef.current), key);
+      setP((current) => ({ ...current, ...entered }));
+      try {
+        const [me, history] = await Promise.all([
+          api.me(user.id, line.base),
+          api.accountHistory(user.id, line.base, 1, 100),
+        ]);
+        if (cancel || activeAccount() !== key) return;
+        const interactions = me.interactions || {};
+        const remote = {
+          likes: Array.isArray(interactions.like_video_ids) ? interactions.like_video_ids : entered.likes,
+          favs: Array.isArray(interactions.favorite_video_ids) ? interactions.favorite_video_ids : entered.favs,
+          follows: Array.isArray(interactions.follow_user_ids) ? interactions.follow_user_ids : entered.follows,
+          history: history.items,
+        };
+        const merged = await api.accountMerge(entered, remote);
+        if (cancel || activeAccount() !== key) return;
+        setP((current) => {
+          const next = { ...current, ...merged };
+          rememberAccount(libraryOf(next), key);
+          return next;
+        });
+      } catch {
+        /* 同步失败保留刚进入账号时的本地副本，不清空，也不改偏好。 */
+      }
+    };
+    void sync();
+    return () => { cancel = true; };
+  }, [user, lineEpoch]);
 
   useEffect(() => {
     api.boot()

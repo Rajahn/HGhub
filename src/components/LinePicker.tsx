@@ -46,6 +46,7 @@ function GroupHead({ title, hint, actions }: { title: string; hint: string; acti
 export default function LinePicker({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { toast, setUser } = useStore();
   const [state, setState] = useState<LineState | null>(null);
+  const [custom, setCustom] = useState("");
   const [mirrors, setMirrors] = useState<LineItem[] | null>(null);
   const [recommended, setRecommended] = useState<LineItem[] | null>(null);
   const [mirrorErr, setMirrorErr] = useState("");
@@ -206,6 +207,22 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
             <Row key={it.url} item={it} current={state?.base === it.url} probe={probes[it.url]}
               busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
           ))}
+        </div>
+
+        <div className="mt-4 rounded-(--r-md) bg-s2 p-3.5">
+          <div className="text-[12.5px] font-semibold text-on">自定义 HTTPS 镜像</div>
+          <p className="text-[10.5px] text-mut leading-relaxed mt-1">只有在这里保存，才会允许这个地址登录。旧的线路文件不会自动获得登录权限。切换来源会退出当前账号。</p>
+          <input value={custom} onChange={(event) => setCustom(event.target.value)} placeholder="https://镜像地址"
+            className="mt-2 w-full h-10 px-3 rounded-(--r-sm) bg-s3 text-[12.5px] text-on outline-none" autoCapitalize="off" autoCorrect="off" />
+          <button disabled={!custom.trim()} onClick={() => { void (async () => {
+            try {
+              const saved = await api.lineCustomSet(custom.trim());
+              if (saved.base !== state?.base) setUser(null);
+              setState((prev) => prev ? { ...prev, base: saved.base } : prev);
+              window.dispatchEvent(new Event("hg:line-changed"));
+              toast("已保存自定义镜像", "ok");
+            } catch (error) { toast((error as Error).message || "镜像无效", "info"); }
+          })(); }} className="mt-2 h-9 px-3 rounded-(--r-ctl) bg-primary text-on-primary text-[12px] pressable disabled:opacity-50">保存镜像</button>
         </div>
 
         <div className="text-[10px] text-dim leading-relaxed px-1 mt-4">
