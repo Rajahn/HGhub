@@ -77,6 +77,46 @@ pub async fn line_set(state: State<'_, Api>, url: String) -> Result<String, Stri
     Ok(next)
 }
 
+#[tauri::command]
+pub async fn line_custom_set(state: State<'_, Api>, url: String) -> Result<Value, String> {
+    let previous = base();
+    let applied = crate::net::set_custom_base(&url)?;
+    crate::net::refresh_client();
+    if previous != applied {
+        state.session.clear();
+    }
+    Ok(json!({ "base": applied, "custom": crate::net::is_custom_line() }))
+}
+
+#[tauri::command]
+pub async fn line_reset(state: State<'_, Api>) -> Result<Value, String> {
+    let applied = line_set(state, crate::net::DEFAULT_BASE.to_string()).await?;
+    crate::net::refresh_client();
+    Ok(json!({ "base": applied, "custom": false }))
+}
+
+#[tauri::command]
+pub async fn proxy_state() -> Result<Value, String> {
+    Ok(crate::net::proxy_state())
+}
+
+#[tauri::command]
+pub async fn proxy_set(mode: String, url: String) -> Result<Value, String> {
+    crate::proxy::set(&mode, &url)?;
+    crate::net::refresh_client();
+    let state = crate::net::proxy_state();
+    crate::playback_log::record("proxy.changed", json!({
+        "mode": state.get("mode"),
+        "proxy": state.get("effective"),
+    }));
+    Ok(state)
+}
+
+#[tauri::command]
+pub async fn proxy_test(mode: String, url: String) -> Result<Value, String> {
+    Ok(crate::net::test_proxy(&mode, &url).await)
+}
+
 /// 从地址发布页抓镜像线路（只在用户点开「线路」时调用）。
 #[tauri::command]
 pub async fn line_mirrors() -> Result<Value, String> {
@@ -146,8 +186,11 @@ pub async fn line_try_main() -> Result<Value, String> {
 
 /* ───────────────────────── 更新检查 ───────────────────────── */
 
+/// 旧更新源。保留名字是为了说明这里不能再请求它，也不能改去请求别的仓库。
+#[allow(dead_code)]
 const REPO: &str = "zxsos/HGhub";
 
+#[allow(dead_code)]
 fn ver_parts(v: &str) -> Vec<u64> {
     v.trim()
         .trim_start_matches(['v', 'V'])
@@ -157,6 +200,7 @@ fn ver_parts(v: &str) -> Vec<u64> {
 }
 
 /// 只比较数字段：`v1.2.0` > `1.1.9`；解析不出的段按 0 处理。
+#[allow(dead_code)]
 fn is_newer(latest: &str, current: &str) -> bool {
     let (a, b) = (ver_parts(latest), ver_parts(current));
     for i in 0..a.len().max(b.len()) {
@@ -173,6 +217,7 @@ fn is_newer(latest: &str, current: &str) -> bool {
 ///
 /// 我们的 tag 是 `hgfix-1.2.1-r5`，上游是 `v1.2.0`，release name 是 `HGhub 1.2.1+hg.1`。
 /// 直接拿去比会从第一位就判负（`hgfix-1` 解析成 0），所以先抠出版本号。
+#[allow(dead_code)]
 fn version_in(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -207,70 +252,15 @@ pub async fn line_health() -> Result<Value, String> {
 #[tauri::command]
 pub async fn check_update() -> Result<Value, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = crate::net::get(
-        &url,
-        std::time::Duration::from_secs(12),
-        Some("application/vnd.github+json"),
-        None,
-    )
-    .await?;
-
-    let status = resp.status();
-    if status.as_u16() == 404 {
-        // 还没发过 release
-        return Ok(json!({
-            "current": current, "latest": "", "has_update": false,
-            "url": format!("https://github.com/{REPO}/releases"),
-        }));
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub 返回 HTTP {status}"));
-    }
-
-    let v: Value = resp.json().await.map_err(|e| crate::net::err_text(&e))?;
-    let tag = v
-        .get("tag_name")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let html = v
-        .get("html_url")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("https://github.com/{REPO}/releases"));
-    let notes = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
-    // tag 是 `hgfix-1.2.1-r5`，不能直接拿整串比大小
-    let latest = {
-        let found = version_in(&tag);
-        if found.is_empty() {
-            tag.trim_start_matches(['v', 'V']).to_string()
-        } else {
-            found
-        }
-    };
-
-    // 顺手把「这个平台该下哪个包」挑出来，前端好直接应用内更新
-    let assets = v.get("assets").and_then(Value::as_array).cloned().unwrap_or_default();
-    let asset = assets
-        .iter()
-        .filter_map(|a| {
-            let name = a.get("name").and_then(Value::as_str)?;
-            let url = a.get("browser_download_url").and_then(Value::as_str)?;
-            Some((name.to_string(), url.to_string()))
-        })
-        .filter(|(n, _)| asset_rank(n) > 0)
-        .max_by_key(|(n, _)| asset_rank(n));
+    // 没有与本安装包同一签名的发布渠道。不要把用户带到其他仓库的安装包。
+    let _ = REPO;
     Ok(json!({
         "current": current,
-        "latest": latest,
-        "tag": tag,
-        "has_update": !latest.is_empty() && is_newer(&latest, &current),
-        "asset": asset.map(|(name, url)| json!({ "name": name, "url": url })),
-        "url": html,
-        "name": v.get("name").and_then(|x| x.as_str()).unwrap_or(""),
-        "published_at": v.get("published_at").and_then(|x| x.as_str()).unwrap_or(""),
-        "notes": notes.chars().take(800).collect::<String>(),
+        "latest": "",
+        "has_update": false,
+        "manual": true,
+        "url": "",
+        "message": "应用内更新已关闭。当前没有与这个安装包签名匹配的发布渠道，请不要从其他仓库安装。需要新版本时，请用同一把证书覆盖安装。",
     }))
 }
 
@@ -279,6 +269,7 @@ pub async fn check_update() -> Result<Value, String> {
 ///
 /// 安卓的 release 里同时有 arm64 / arm(v7) / x86_64 三个 apk，光看「是不是 apk」
 /// 会先撞上 armv7 那个，64 位机器就降到 32 位跑了。所以按架构给分，取最高。
+#[allow(dead_code)]
 fn asset_rank(name: &str) -> u8 {
     let n = name.to_ascii_lowercase();
     if cfg!(target_os = "android") {
@@ -557,18 +548,81 @@ pub async fn api_logout(state: State<'_, Api>) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
-#[tauri::command]
-pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
+fn require_account(state: &Api, expected_user_id: Option<i64>, expected_origin: Option<&str>) -> Result<(String, String), String> {
     let origin = base();
-    let token = state.session.token(&origin);
-    let me = edge(&origin, "GET", "/api/account/me", None, token.as_deref()).await?;
+    if expected_origin.is_some_and(|want| want != origin) {
+        return Err("账号或线路已变化，请重试".into());
+    }
+    if crate::network_policy::strict_security() && !crate::net::trusted_auth_origin(&origin) {
+        return Err("当前线路不能携带登录".into());
+    }
+    let token = state.session.token(&origin).ok_or("请先登录")?;
+    if let Some(id) = expected_user_id {
+        let user = state.session.user(&origin);
+        if user.get("id").and_then(Value::as_i64) != Some(id) {
+            return Err("账号已变化，请重试".into());
+        }
+    }
+    Ok((origin, token))
+}
+
+#[tauri::command]
+pub async fn api_me(state: State<'_, Api>, expected_user_id: Option<i64>, expected_origin: Option<String>) -> Result<Value, String> {
+    let (origin, token) = require_account(&state, expected_user_id, expected_origin.as_deref())?;
+    let me = edge(&origin, "GET", "/api/account/me", None, Some(&token)).await?;
+    if base() != origin || state.session.token(&origin).as_deref() != Some(token.as_str()) {
+        return Err("读取账号期间登录状态已变化".into());
+    }
+    state.session.set(&origin, token, me.clone());
+    Ok(json!({
+        "user": me,
+        "origin": origin,
+        "interactions": me.get("interactions").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+fn history_page(value: Value) -> Result<Value, String> {
+    let items = value.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let kept: Vec<Value> = items.into_iter().filter_map(|item| {
+        if item.get("target_type").and_then(Value::as_str).is_some_and(|kind| kind != "video") {
+            return None;
+        }
+        let video_id = item.get("video_id").and_then(Value::as_i64).filter(|id| *id > 0)?;
+        Some(json!({
+            "id": item.get("id").and_then(Value::as_i64).unwrap_or(video_id),
+            "video_id": video_id,
+            "target_type": "video",
+            "last_ep": item.get("last_ep").and_then(Value::as_u64).unwrap_or(1).max(1),
+            "updated_at": item.get("updated_at").and_then(Value::as_str).unwrap_or(""),
+        }))
+    }).collect();
+    Ok(json!({ "items": kept, "pagination": value.get("pagination").cloned().unwrap_or(Value::Null) }))
+}
+
+#[tauri::command]
+pub async fn api_account_history(state: State<'_, Api>, expected_user_id: i64, expected_origin: String, page: u32, size: u32) -> Result<Value, String> {
+    let (origin, token) = require_account(&state, Some(expected_user_id), Some(&expected_origin))?;
+    let page = page.max(1);
+    let size = size.clamp(1, 100);
+    let value = edge(&origin, "GET", &format!("/api/users/me/history?page={page}&size={size}"), None, Some(&token)).await?;
     if base() != origin {
-        return Err("读取账号期间线路已变化".into());
+        return Err("读取观看记录期间线路已变化".into());
     }
-    if let Some(token) = state.session.token(&origin) {
-        state.session.set(&origin, token, me.clone());
+    history_page(value)
+}
+
+#[tauri::command]
+pub fn account_merge(local: Value, remote: Value) -> Value {
+    crate::account_sync::merge_library(&local, &remote)
+}
+
+#[tauri::command]
+pub async fn api_account_history_record(state: State<'_, Api>, expected_user_id: i64, expected_origin: String, video_id: i64, ep: u32) -> Result<Value, String> {
+    if video_id <= 0 || ep == 0 {
+        return Err("观看记录参数无效".into());
     }
-    Ok(me)
+    let (origin, token) = require_account(&state, Some(expected_user_id), Some(&expected_origin))?;
+    edge(&origin, "POST", "/api/users/me/history", Some(json!({"video_id": video_id, "ep": ep})), Some(&token)).await
 }
 
 /* ───────────────────────── 列表 ───────────────────────── */
@@ -664,7 +718,31 @@ pub async fn api_search(
 /// 热搜榜：`/api/search/hot` 返回 data.items（word/heat）。
 #[tauri::command]
 pub async fn api_search_hot(state: State<'_, Api>) -> Result<Value, String> {
-    state.get("/api/search/hot").await
+    match crate::search_hot::fetch().await {
+        Ok(videos) => {
+            let empty = videos.get("items").and_then(Value::as_array).is_some_and(Vec::is_empty);
+            if !empty {
+                let mut videos = videos;
+                if let Some(obj) = videos.as_object_mut() {
+                    obj.insert("kind".into(), json!("videos"));
+                }
+                return Ok(videos);
+            }
+            keyword_hot(&state, "热搜页没有可用影片").await
+        }
+        Err(error) => keyword_hot(&state, &error).await,
+    }
+}
+
+async fn keyword_hot(state: &Api, reason: &str) -> Result<Value, String> {
+    match state.get("/api/search/hot").await {
+        Ok(value) => Ok(json!({
+            "kind": "keywords",
+            "items": value.get("items").cloned().unwrap_or(json!([])),
+            "fallback": reason,
+        })),
+        Err(error) => Err(format!("热搜影片不可用（{reason}），关键词榜也失败：{error}")),
+    }
 }
 
 #[tauri::command]

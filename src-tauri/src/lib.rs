@@ -1,3 +1,4 @@
+mod account_sync;
 mod api;
 mod download_io;
 mod download_plan;
@@ -17,6 +18,8 @@ mod media_dns;
 mod net;
 mod network_policy;
 mod playback_log;
+mod proxy;
+mod search_hot;
 mod session;
 mod ts_mp4;
 
@@ -158,7 +161,14 @@ pub fn run() {
             let uri = request.uri().clone();
             let path = uri.path().to_string();
             let query = uri.query().unwrap_or("").to_string();
-            let range = request.headers().get("Range").and_then(|value| value.to_str().ok()).map(str::to_string);
+            let range = if request.method() == tauri::http::Method::GET
+                && !request.headers().contains_key("If-Range")
+                && request.headers().get_all("Range").iter().count() == 1
+            {
+                request.headers().get("Range").and_then(|value| value.to_str().ok()).map(str::to_string)
+            } else {
+                None
+            };
             if path == "/local" {
                 tauri::async_runtime::spawn(async move {
                     responder.respond(download_queue::local_file_response(&query, range.as_deref()));
@@ -169,7 +179,7 @@ pub fn run() {
             // （Windows/Android 是 http://<scheme>.localhost，macOS/iOS/Linux 是 <scheme>://localhost）。
             // 它同时是 m3u8 分片/key 改写用的前缀，必须与前端 src/api.ts 的 LOCAL 一致。
             tauri::async_runtime::spawn(async move {
-                let mut resp = media::handle(&path, &query, media::LOCAL_ORIGIN).await;
+                let mut resp = media::handle_with_range(&path, &query, media::LOCAL_ORIGIN, range.as_deref()).await;
                 if let Some(origin) =
                     request_origin.and_then(|s| tauri::http::HeaderValue::from_str(&s).ok())
                 {
@@ -196,6 +206,11 @@ pub fn run() {
             api::net_diag,
             api::line_state,
             api::line_set,
+            api::line_custom_set,
+            api::line_reset,
+            api::proxy_state,
+            api::proxy_set,
+            api::proxy_test,
             api::line_mirrors,
             api::line_probe,
             api::line_auto,
@@ -209,6 +224,9 @@ pub fn run() {
             api::api_register,
             api::api_logout,
             api::api_me,
+            api::account_merge,
+            api::api_account_history,
+            api::api_account_history_record,
             api::api_feed,
             api::api_topics,
             api::api_topic,

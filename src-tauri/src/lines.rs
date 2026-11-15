@@ -38,7 +38,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// 发布页推荐过的镜像 origin。严格模式下只有这些镜像允许携带凭据。
 ///
 /// 国内只能走镜像，而镜像与主站同一后端；不认它们的话，切过去之后
-/// 已登录用户的每个带 token 请求都会被挡成「镜像线路仅供游客浏览」。
+/// 已登录用户的每个带 token 请求都会被挡住，除非这是固定线路或用户明确保存的自定义镜像。
 /// 只记录**发布页真的给过的**地址，用户手填的域名不会进这张表。
 static TRUSTED_MIRRORS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 fn remember_origin(origin: String) {

@@ -3,6 +3,8 @@ import { api, APP_VERSION, hostOf, logLine, platform, type UpdateInfo } from "..
 import { useStore } from "../store";
 import { Modal, Toggle } from "../components/ui";
 import LinePicker from "../components/LinePicker";
+import ProxySettings from "../components/ProxySettings";
+import TagBlockSettings from "../components/TagBlockSettings";
 import { autoLineEnabled, pickLine, setAutoLine } from "../autoLine";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, tracePlayback, usePlaybackLog } from "../playbackDiagnostics";
 import { formatNetDiag, shortVerdict } from "../netDiagReport";
@@ -17,6 +19,8 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [clearOpen, setClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [lineOpen, setLineOpen] = useState(false);
+  const [proxyOpen, setProxyOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
   const [lineBase, setLineBase] = useState("");
   const [autoLineOn, setAutoLineOn] = useState(autoLineEnabled());
   const [checking, setChecking] = useState(false);
@@ -39,6 +43,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
     setChecking(true);
     try {
       const info = await api.checkUpdate();
+      if (info.manual || !info.url) { toast(info.message || "请用同一签名的安装包手动更新", "info"); return; }
       if (info.has_update) setUpdate(info);
       else toast(`已是最新版本 v${info.current}`, "ok");
     } catch (e) {
@@ -260,12 +265,31 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
             </button>
           </Section>
 
+          <Section title="网络与内容">
+            <button onClick={() => setProxyOpen(true)} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><ILink size={16} /></span>
+              <div className="flex-1">
+                <div className="text-[12.5px] text-on">代理</div>
+                <div className="text-[10.5px] text-mut">自定义 http / https / socks，或直连。安卓不读取 Wi-Fi 代理</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </button>
+            <button onClick={() => setTagsOpen(true)} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable">
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IList size={16} /></span>
+              <div className="flex-1">
+                <div className="text-[12.5px] text-on">屏蔽标签</div>
+                <div className="text-[10.5px] text-mut">只在本机隐藏，不影响下载和离线片</div>
+              </div>
+              <IChevR size={15} className="text-mut" />
+            </button>
+          </Section>
+
           <Section title="其他">
             <button onClick={checkUpdate} disabled={checking} className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable disabled:opacity-60">
               <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IRefresh size={16} /></span>
               <div className="flex-1">
                 <div className="text-[12.5px] text-on">检查更新</div>
-                <div className="text-[10.5px] text-mut">{checking ? "检查中…" : `当前 v${APP_VERSION} · 对比 GitHub Release`}</div>
+                <div className="text-[10.5px] text-mut">{checking ? "检查中…" : `当前 v${APP_VERSION} · 手动更新，不使用其他仓库的安装包`}</div>
               </div>
               <IChevR size={15} className="text-mut" />
             </button>
@@ -390,6 +414,8 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
           <div className="text-[10px] text-dim mt-2.5 break-all">{update?.url}</div>
         </div>
       </Modal>
+      {proxyOpen && <ProxySettings onBack={() => setProxyOpen(false)} />}
+      {tagsOpen && <TagBlockSettings onBack={() => setTagsOpen(false)} />}
     </div>
   );
 }

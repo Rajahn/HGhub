@@ -1,0 +1,17 @@
+Required Notice
+
+本仓库主体沿用 HGhub：
+Copyright (c) 2026 HGhub contributors (https://github.com/Minireel/HGhub)
+
+以下能力选自 HGhubX 提交 aedd15382ef1d837b2c445b27c53aa00ce301dc6，
+按 PolyForm Noncommercial 1.0.0 保留其 Required Notice。这些文件或其中移植的部分适用：
+Copyright (c) 2026 HGhubX contributors (https://github.com/zxsos/HGhubX)
+
+- src-tauri/src/proxy.rs
+- src-tauri/src/search_hot.rs
+- src-tauri/src/account_sync.rs（合并规则）
+- src-tauri/src/media.rs 中的字节范围处理
+- src/contentPreferences.ts
+- 自定义镜像的显式授权、账号库与游客库隔离
+
+两边许可证都是 PolyForm Noncommercial 1.0.0，不提供再许可。

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, fmt } from "../api";
 import type { TopicCard, TagGroup, VideoCard } from "../types";
 import { useStore } from "../store";
+import { useContentPreferences } from "../contentPreferences";
 import { Masonry } from "../components/cards";
 import { InplaceSearch } from "../components/InplaceSearch";
 import { Empty, Img } from "../components/ui";
@@ -234,6 +235,8 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
 /* ================= 标签视频页 ================= */
 export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string; onBack: () => void; wide: boolean }) {
   const { push, toast } = useStore();
+  const tags = useContentPreferences();
+  const blocked = tags.isTagBlocked(name) || tags.isTagBlocked(tag);
   const [searching, setSearching] = useState(false);
   const [items, setItems] = useState<VideoCard[]>([]);
   const [page, setPage] = useState(0);
@@ -283,6 +286,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
         <div className="px-3 pt-2 pb-3 flex items-center gap-2.5">
           <button onClick={onBack} className="w-10 h-10 rounded-full flex items-center justify-center text-on hover:bg-s3 pressable"><IBack size={20} /></button>
           <span className="text-[16px] font-bold text-on">{name}</span>
+          <button onClick={() => blocked ? tags.unblockTag(name) : tags.blockTags([name])} className="text-[11px] text-primary pressable">{blocked ? "取消屏蔽" : "屏蔽"}</button>
           <span className="text-[10.5px] text-mut">{items.length} 部</span>
           <button onClick={() => setSearching(true)} aria-label="搜索短剧" className="ml-auto w-9 h-9 rounded-full flex items-center justify-center text-on hover:bg-s3 pressable"><ISearch size={19} /></button>
         </div>

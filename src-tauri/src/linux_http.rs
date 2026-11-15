@@ -75,7 +75,7 @@ fn serve(mut stream: TcpStream) -> std::io::Result<()> {
     let response = if path == "/local" {
         crate::download_queue::local_file_response(query, range.as_deref())
     } else {
-        tauri::async_runtime::block_on(crate::media::handle(path, query, ORIGIN))
+        tauri::async_runtime::block_on(crate::media::handle_with_range(path, query, ORIGIN, range.as_deref()))
     };
     let (parts, body) = response.into_parts();
 

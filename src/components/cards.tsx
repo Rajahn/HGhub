@@ -1,5 +1,6 @@
 import React from "react";
 import { cover, fmt } from "../api";
+import { blockReason, useContentPreferences } from "../contentPreferences";
 import type { VideoCard } from "../types";
 import { IHeartF, IPlayF } from "../icons";
 import { Img } from "./ui";
@@ -37,10 +38,12 @@ export function WaterfallCard({ v, onOpen }: { v: VideoCard; onOpen: () => void 
 export function Masonry({ videos, onOpen, wide = false, gap = "gap-1" }: {
   videos: VideoCard[]; onOpen: (v: VideoCard) => void; wide?: boolean; gap?: string;
 }) {
+  const prefs = useContentPreferences();
+  const visible = videos.filter((video) => !blockReason(video.tags || [], prefs));
   const cols = wide ? "grid-cols-3 xl:grid-cols-4" : "grid-cols-2";
   return (
     <div className={`grid ${cols} ${gap} items-start`}>
-      {videos.map((v) => (
+      {visible.map((v) => (
         <div key={v.id} style={{ transform: "translateZ(0)" }}>
           <WaterfallCard v={v} onOpen={() => onOpen(v)} />
         </div>
@@ -72,6 +75,8 @@ export function RankRow({ item, onOpen, metricMax }: {
   item: { rank: number; video_id: number; title: string; cover: string; tags: string[]; score: number; metric_value: number; metric_label: string };
   onOpen: () => void; metricMax: number;
 }) {
+  const prefs = useContentPreferences();
+  if (blockReason(item.tags || [], prefs)) return null;
   const i = item.rank - 1;
   return (
     <button onClick={onOpen}

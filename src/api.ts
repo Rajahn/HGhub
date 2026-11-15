@@ -129,7 +129,9 @@ export const api = {
   register: (username: string, password: string, email = "") =>
     call<{ user: User }>("api_register", { username, password, email }),
   logout: () => call<{ ok: boolean }>("api_logout"),
-  me: () => call<User>("api_me"),
+  me: (expectedUserId?: number, expectedOrigin?: string) =>
+    call<{ user: User; origin: string; interactions: Record<string, unknown> | null }>("api_me", { expectedUserId, expectedOrigin }),
+  accountMerge: (local: unknown, remote: unknown) => call<import("./accountBoundary").Library>("account_merge", { local, remote }),
 
   feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
   topics: () => call<{ items: TopicCard[] }>("api_topics"),
@@ -151,7 +153,7 @@ export const api = {
     call<{ items: Post[]; pagination: Paged<Post>["pagination"]; keyword: string }>(
       "api_search", { q, page, size, kind: "post" },
     ),
-  searchHot: () => call<{ items: HotWord[] }>("api_search_hot"),
+  searchHot: () => call<HotSearch>("api_search_hot"),
   posts: (page = 1, size = 20) => call<Paged<Post>>("api_posts", { page, size }),
   post: (id: number) => call<Post & { content?: string; video_url?: string }>("api_post", { id }),
   /** 吃瓜帖视频：详情里 video_url 恒为空，地址由 playback 接口下发（可能多段）。 */
@@ -185,6 +187,15 @@ export const api = {
   /* 线路（数据源）：固定线路写死在 Rust 侧，镜像线路从地址发布页拉、推荐镜像从发布入口页拉 */
   lineState: () => call<LineState>("line_state"),
   lineSet: (url: string) => call<string>("line_set", { url }),
+  lineCustomSet: (url: string) => call<{ base: string; custom: boolean }>("line_custom_set", { url }),
+  lineReset: () => call<{ base: string; custom: boolean }>("line_reset"),
+  proxyState: () => call<ProxyState>("proxy_state"),
+  proxySet: (mode: string, url: string) => call<ProxyState>("proxy_set", { mode, url }),
+  proxyTest: (mode: string, url: string) => call<{ ok: boolean; ms: number; error?: string }>("proxy_test", { mode, url }),
+  accountHistory: (expectedUserId: number, expectedOrigin: string, page = 1, size = 100) =>
+    call<{ items: AccountHistoryItem[] }>("api_account_history", { expectedUserId, expectedOrigin, page, size }),
+  accountHistoryRecord: (expectedUserId: number, expectedOrigin: string, videoId: number, ep: number) =>
+    call<unknown>("api_account_history_record", { expectedUserId, expectedOrigin, videoId, ep }),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
   lineAuto: () => call<LineAuto>("line_auto"),
@@ -207,6 +218,8 @@ export type UpdateInfo = {
   latest: string;
   tag?: string;
   has_update: boolean;
+  manual?: boolean;
+  message?: string;
   url: string;
   name?: string;
   published_at?: string;
@@ -215,6 +228,10 @@ export type UpdateInfo = {
 
 /* ── 线路（数据源） ─────────────────────────────────────── */
 
+export type HotVideo = { video_id: number; title: string; plays?: number };
+export type HotSearch = { kind?: "videos" | "keywords"; items: Array<HotWord | HotVideo>; fallback?: string };
+export type ProxyState = { mode: "system" | "custom" | "off"; url: string; effective?: string | null; android_system_proxy: "unsupported"; note: string };
+export type AccountHistoryItem = { id: number; video_id: number; last_ep: number; updated_at: string };
 export type LineItem = { name?: string; url: string; host?: string };
 export type LineState = { base: string; default: string; fixed: LineItem[] };
 export type LineMirrors = { source: string; script?: string; items: LineItem[]; recommended_source?: string; recommended: LineItem[] };
